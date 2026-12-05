@@ -5,6 +5,7 @@ import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart as RePieChart, Respon
 import { db, money, today, monthKey, monthLabel, seedIfEmpty, getAccountStartDate } from './lib/db';
 import { answerFinanceQuestion, createAllocation } from './lib/intelligence';
 import { syncPending, watchConnection } from './lib/sync';
+import { supabase } from './lib/supabase';
 
 const navItems = [
   { id: 'home', label: 'Home', icon: House },
@@ -33,6 +34,67 @@ function dueScheduleDates(schedule, through=today()) {
 }
 
 function App() {
+  const [session, setSession] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [localGuest, setLocalGuest] = useState(localStorage.getItem('minta-local-guest') === '1');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    if (!supabase) { setAuthReady(true); return; }
+    supabase.auth.getSession().then(({ data }) => { if (alive) { setSession(data.session); setAuthReady(true); } });
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession); setAuthReady(true);
+      if (nextSession) { localStorage.removeItem('minta-local-guest'); setLocalGuest(false); }
+    });
+    return () => { alive = false; listener.subscription.unsubscribe(); };
+  }, []);
+
+  const continueAsGuest = async () => {
+    setAuthBusy(true); setAuthError('');
+    try {
+      if (supabase && navigator.onLine) {
+        const { data, error } = await supabase.auth.signInAnonymously();
+        if (error) throw error;
+        setSession(data.session);
+      } else {
+        localStorage.setItem('minta-local-guest', '1'); setLocalGuest(true);
+      }
+    } catch (error) {
+      // Guest mode remains usable locally even before anonymous auth is enabled in Supabase.
+      localStorage.setItem('minta-local-guest', '1'); setLocalGuest(true);
+      setAuthError('Guest lokal aktif. Untuk akun cloud, aktifkan Anonymous Sign-ins di Supabase.');
+    } finally { setAuthBusy(false); }
+  };
+
+  const authenticate = async (provider) => {
+    if (!supabase) { setAuthError('Koneksi Supabase belum tersedia. Periksa Environment Variables lalu redeploy.'); return; }
+    if (!navigator.onLine) { setAuthError('Login Google/Apple memerlukan koneksi internet.'); return; }
+    setAuthBusy(true); setAuthError('');
+    try {
+      const options = { redirectTo: window.location.origin };
+      const result = session?.user?.is_anonymous
+        ? await supabase.auth.linkIdentity({ provider, options })
+        : await supabase.auth.signInWithOAuth({ provider, options });
+      if (result.error) throw result.error;
+    } catch (error) { setAuthError(error.message || 'Login belum berhasil. Periksa konfigurasi provider di Supabase.'); setAuthBusy(false); }
+  };
+
+  const signOut = async () => {
+    if (supabase && session) await supabase.auth.signOut();
+    setSession(null); setLocalGuest(false); localStorage.removeItem('minta-local-guest');
+  };
+  if (!authReady) return <div className="auth-loading">MINTA</div>;
+  if (session || localGuest) return <FinanceApp authUser={session?.user || null} authMode={session?.user?.is_anonymous ? 'guest-cloud' : session ? 'account' : 'guest-local'} onUpgrade={() => { window.dispatchEvent(new Event('minta-open-auth')); }} onSignOut={signOut} onGoogle={() => authenticate('google')} onApple={() => authenticate('apple')} authBusy={authBusy} authError={authError} />;
+  return <AuthWelcome onGoogle={() => authenticate('google')} onApple={() => authenticate('apple')} onGuest={continueAsGuest} busy={authBusy} error={authError} />;
+}
+
+function AuthWelcome({ onGoogle, onApple, onGuest, busy, error, showGuest = true }) {
+  return <div className="auth-screen"><div className="auth-card"><div className="auth-logo"><img src="/minta-logo.png" alt="MINTA" /></div><div className="auth-eyebrow">MAKE YOUR MONEY MAKE SENSE</div><h1>atur uangmu,<br/>tanpa ribet.</h1><p>kelola keuanganmu dengan lebih sadar, satu langkah kecil setiap hari.</p><div className="auth-actions"><button className="auth-provider" onClick={onGoogle} disabled={busy}><span className="google-g">G</span> Lanjutkan dengan Google</button><button className="auth-provider" onClick={onApple} disabled={busy}><span className="apple-mark">●</span> Lanjutkan dengan Apple</button>{showGuest&&<><div className="auth-divider"><span>atau</span></div><button className="auth-guest" onClick={onGuest} disabled={busy}>Lanjutkan sebagai Guest</button></>}</div><small className="auth-privacy">Dengan melanjutkan, data keuanganmu tetap menjadi milikmu.</small>{busy&&<div className="auth-message">menghubungkan akun...</div>}{error&&<div className="auth-error">{error}</div>}</div></div>;
+}
+
+function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onApple, authBusy, authError }) {
   const [page, setPage] = useState('home');
   const [dark, setDark] = useState(localStorage.getItem('minta-theme') === 'dark');
   const [online, setOnline] = useState(navigator.onLine);
@@ -51,6 +113,8 @@ function App() {
   const [aiMessages, setAiMessages] = useState([{ role: 'assistant', text: 'haii! aku MINTA AI 👋\naku bisa bantu kamu memahami pengeluaran, menyusun budget, dan membaca kebiasaan keuanganmu. mau mulai dari mana?' }]);
   const [syncLabel, setSyncLabel] = useState('');
   const [accountStart, setAccountStart] = useState(today());
+  const [showAuthUpgrade, setShowAuthUpgrade] = useState(false);
+  useEffect(() => { const open = () => setShowAuthUpgrade(true); window.addEventListener('minta-open-auth', open); return () => window.removeEventListener('minta-open-auth', open); }, []);
 
   const refresh = async () => {
     const [t,w,b,g,r] = await Promise.all([db.transactions.toArray(),db.wallets.toArray(),db.budgets.toArray(),db.goals.toArray(),db.recurring.toArray()]);
@@ -162,10 +226,11 @@ function App() {
         {page==='split'&&<SplitBillPage/>}
         {page==='fixed-income'&&<RecurringPage type="income" schedules={recurring.filter(x=>x.type==='income')} wallets={wallets} onSave={saveRecurring} onToggle={toggleRecurring} onDelete={deleteRecurring} onConfirm={confirmRecurring} />}
         {page==='fixed-expense'&&<RecurringPage type="expense" schedules={recurring.filter(x=>x.type==='expense')} wallets={wallets} onSave={saveRecurring} onToggle={toggleRecurring} onDelete={deleteRecurring} onConfirm={confirmRecurring} />}
-        {page==='settings'&&<SettingsPage {...{dark,setDark,exportCsv,online,syncLabel}}/>}
+        {page==='settings'&&<SettingsPage {...{dark,setDark,exportCsv,online,syncLabel,authUser,authMode,onUpgrade,onSignOut}}/>}
       </motion.div></AnimatePresence></div>
       <footer className="footer-note">MINTA <span>·</span> make your money make sense. <span className="footer-status">{online?'data tersimpan di perangkat':'kamu sedang offline'}</span></footer>
     </main>
+    {showAuthUpgrade&&<div className="auth-upgrade-overlay"><button className="auth-upgrade-close" onClick={()=>setShowAuthUpgrade(false)} aria-label="Tutup">×</button><AuthWelcome onGoogle={onGoogle} onApple={onApple} onGuest={()=>setShowAuthUpgrade(false)} busy={authBusy} error={authError} showGuest={false}/></div>}
     <AnimatePresence>{modal&&<Modal type={modal} editing={editing} wallets={wallets} onClose={()=>{setModal(null);setEditing(null)}} onSave={{transaction:addTransaction,wallet:saveWallet,budget:saveBudget,goal:saveGoal}[modal]}/>}</AnimatePresence>
     <AnimatePresence>{toast&&<motion.div className="toast" initial={{opacity:0,y:15}} animate={{opacity:1,y:0}} exit={{opacity:0,y:10}}><Check size={16}/>{toast}</motion.div>}</AnimatePresence>
   </div>;
@@ -232,7 +297,7 @@ function RecurringPage({type,schedules,wallets,onSave,onToggle,onDelete,onConfir
   return <div className="recurring-layout"><section className="panel recurring-form"><div className="split-heading-icon">{income?<ArrowDownLeft size={22}/>:<CalendarClock size={22}/>}</div><SectionHeading title={income?'Atur pemasukan rutin':'Atur pengeluaran rutin'} sub={income?'jadwalkan uang saku, gaji, atau pemasukan yang kamu terima berkala.':'jadwalkan tagihan, kos, cicilan, atau pengeluaran berkala.'}/><form onSubmit={submit} className="modal-form"><label>Nama jadwal<input required value={name} onChange={e=>setName(e.target.value)} placeholder={income?'contoh: uang saku bulanan':'contoh: bayar kos'}/></label><label>Nominal<div className="amount-input"><span>Rp</span><input required min="1" type="number" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="0"/></div></label><label>Kategori<select value={category} onChange={e=>setCategory(e.target.value)}>{(income?incomeCategories:categories).map(c=><option key={c}>{c}</option>)}</select></label><label>Frekuensi<select value={frequency} onChange={e=>setFrequency(e.target.value)}><option value="daily">Setiap hari</option><option value="weekly">Setiap minggu</option><option value="monthly">Setiap bulan</option></select></label>{frequency==='weekly'&&<label>Hari pemasukan/pengeluaran<select value={dayOfWeek} onChange={e=>setDayOfWeek(e.target.value)}>{['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'].map((d,i)=><option key={d} value={i}>{d}</option>)}</select></label>}{frequency==='monthly'&&<label>Tanggal setiap bulan<input type="number" min="1" max="31" value={dayOfMonth} onChange={e=>setDayOfMonth(e.target.value)}/><small className="form-hint">jika tanggal tidak tersedia pada bulan tersebut, jadwal berjalan di hari terakhir bulan.</small></label>}<label>Mulai tanggal<input required type="date" value={nextDate} onChange={e=>setNextDate(e.target.value)}/></label><label>Masuk ke wallet<select required value={walletId} onChange={e=>setWalletId(e.target.value)}>{wallets.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label><label className="recurring-check"><input type="checkbox" checked={confirmFirst} onChange={e=>setConfirmFirst(e.target.checked)}/> minta konfirmasi sebelum mencatat transaksi</label><button className="add-button" type="submit"><Plus size={16}/> Simpan jadwal</button></form></section><section className="panel recurring-list"><SectionHeading title={income?'Daftar pemasukan pasti':'Daftar pengeluaran pasti'} sub="jadwal ini terpisah dari transaksi harian."/>{schedules.length?schedules.map(item=><div className="recurring-item" key={item.id}><div className="recurring-item-icon">{income?<ArrowDownLeft size={18}/>:<Repeat size={18}/>}</div><div className="recurring-item-main"><b>{item.name}</b><small>{item.frequency==='daily'?'Setiap hari':item.frequency==='weekly'?`Setiap minggu · ${['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'][item.dayOfWeek]}`:`Setiap bulan · tanggal ${item.dayOfMonth}`} · mulai {item.nextDate}</small><strong className={income?'positive':'negative'}>{money(item.amount)}</strong>{(item.pendingDates||[]).length>0&&<small className="pending-note">{item.pendingDates.length} jadwal menunggu konfirmasi</small>}</div><div className="recurring-actions">{(item.pendingDates||[]).length>0&&<button className="soft-button" onClick={()=>onConfirm(item)}>Catat</button>}<button className="soft-button" onClick={()=>onToggle(item)}>{item.active?'Jeda':'Aktifkan'}</button><button className="icon-button" onClick={()=>onDelete(item)} aria-label="Hapus jadwal"><Trash2 size={16}/></button></div></div>):<Empty text={income?'belum ada pemasukan rutin. tambah jadwal uang saku di atas.':'belum ada pengeluaran rutin. tambah jadwal tagihan di atas.'}/>}</section><div className="split-note"><Lightbulb size={17}/><p>jadwal otomatis akan dicatat saat aplikasi dibuka pada atau setelah tanggal jatuh tempo. jika aplikasi offline/tertutup, jadwal yang terlewat akan diproses saat dibuka kembali. MINTA tidak mendeteksi transfer bank secara langsung.</p></div></div>
 }
 
-function SettingsPage({dark,setDark,exportCsv,online,syncLabel}){return <div className="settings-layout"><section className="panel settings-panel"><SectionHeading title="Appearance" sub="make MINTA feel like yours."/><div className="setting-row"><div className="setting-icon"><Moon size={18}/></div><div><b>Dark mode</b><small>switch between light and dark themes</small></div><button className={`toggle ${dark?'on':''}`} onClick={()=>setDark(!dark)}><i/></button></div></section><section className="panel settings-panel"><SectionHeading title="Your data" sub="your financial data stays in your control."/><div className="setting-row"><div className="setting-icon"><Download size={18}/></div><div><b>Export transactions</b><small>download your transaction history as CSV</small></div><button className="soft-button" onClick={exportCsv}>Export <Download size={14}/></button></div><div className="setting-row"><div className="setting-icon"><ShieldCheck size={18}/></div><div><b>Offline-first storage</b><small>transactions are saved on this device</small></div><span className="status-text">{online?'Active':'Offline'}</span></div><div className="setting-row"><div className="setting-icon"><ArrowLeftRight size={18}/></div><div><b>Cloud sync</b><small>{syncLabel||'configure Supabase to enable account sync'}</small></div><span className="status-text">{online?'Ready':'Paused'}</span></div></section><section className="panel settings-panel"><SectionHeading title="About MINTA"/><div className="about-brand"><div className="brand-mark"><img src="/minta-logo.png" alt="" /></div><div><b>MINTA v1.0</b><small>make your money make sense.</small></div></div><p className="about-copy">MINTA is a personal finance companion designed to help you understand your money, build healthier habits, and make more intentional decisions.</p></section></div>}
+function SettingsPage({dark,setDark,exportCsv,online,syncLabel,authUser,authMode,onUpgrade,onSignOut}){return <div className="settings-layout"><section className="panel settings-panel"><SectionHeading title="Account" sub="your MINTA identity and data access."/><div className="setting-row"><div className="setting-icon"><ShieldCheck size={18}/></div><div><b>{authMode==='guest-local'?'Guest · local device':authMode==='guest-cloud'?'Guest · cloud session':authUser?.email||'Signed-in account'}</b><small>{authMode==='guest-local'?'data tersimpan di perangkat ini':authMode==='guest-cloud'?'guest session Supabase aktif':'akun terhubung'}</small></div>{authMode==='guest-local'||authMode==='guest-cloud'?<button className="soft-button" onClick={onUpgrade}>Upgrade account</button>:<button className="soft-button" onClick={onSignOut}>Sign out</button>}</div></section><section className="panel settings-panel"><SectionHeading title="Appearance" sub="make MINTA feel like yours."/><div className="setting-row"><div className="setting-icon"><Moon size={18}/></div><div><b>Dark mode</b><small>switch between light and dark themes</small></div><button className={`toggle ${dark?'on':''}`} onClick={()=>setDark(!dark)}><i/></button></div></section><section className="panel settings-panel"><SectionHeading title="Your data" sub="your financial data stays in your control."/><div className="setting-row"><div className="setting-icon"><Download size={18}/></div><div><b>Export transactions</b><small>download your transaction history as CSV</small></div><button className="soft-button" onClick={exportCsv}>Export <Download size={14}/></button></div><div className="setting-row"><div className="setting-icon"><ShieldCheck size={18}/></div><div><b>Offline-first storage</b><small>transactions are saved on this device</small></div><span className="status-text">{online?'Active':'Offline'}</span></div><div className="setting-row"><div className="setting-icon"><ArrowLeftRight size={18}/></div><div><b>Cloud sync</b><small>{syncLabel||'configure Supabase to enable account sync'}</small></div><span className="status-text">{online?'Ready':'Paused'}</span></div></section><section className="panel settings-panel"><SectionHeading title="About MINTA"/><div className="about-brand"><div className="brand-mark"><img src="/minta-logo.png" alt="" /></div><div><b>MINTA v1.0</b><small>make your money make sense.</small></div></div><p className="about-copy">MINTA is a personal finance companion designed to help you understand your money, build healthier habits, and make more intentional decisions.</p></section></div>}
 function Modal({type,editing,wallets,onClose,onSave}){const isTx=type==='transaction';const [form,setForm]=useState(()=>type==='transaction'?{type:editing?.type||'expense',amount:editing?.amount||'',category:editing?.category||'Food & Drink',date:editing?.date||today(),note:editing?.note||'',walletId:editing?.walletId||wallets[0]?.id||1}:type==='wallet'?{name:editing?.name||'',type:editing?.type||'bank',balance:editing?.balance||0}:type==='budget'?{category:'Food & Drink',limit:''}:{name:editing?.name||'',target:editing?.target||'',saved:editing?.saved||0,deadline:editing?.deadline||''});const update=(k,v)=>setForm(f=>({...f,[k]:v}));const submit=e=>{e.preventDefault();onSave(form)};const title={transaction:editing?'Edit transaction':'Add transaction',wallet:editing?'Edit wallet':'Add new wallet',budget:'Create a budget',goal:editing?'Edit saving goal':'New saving goal'}[type];return <motion.div className="modal-backdrop" initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onMouseDown={e=>e.target===e.currentTarget&&onClose()}><motion.div className="modal-card" initial={{opacity:0,y:20,scale:.98}} animate={{opacity:1,y:0,scale:1}} exit={{opacity:0,y:12,scale:.98}} transition={{duration:.2}}><div className="modal-head"><div><span className="eyebrow">MINTA · YOUR MONEY, YOUR WAY</span><h2>{title}</h2></div><button className="icon-button" onClick={onClose}><X size={19}/></button></div><form onSubmit={submit} className="modal-form">
 {isTx&&<><div className="type-switch"><button type="button" className={form.type==='expense'?'active expense-active':''} onClick={()=>{update('type','expense');update('category','Food & Drink')}}>Expense</button><button type="button" className={form.type==='income'?'active income-active':''} onClick={()=>{update('type','income');update('category','Salary')}}>Income</button></div><label>Amount<div className="amount-input"><span>Rp</span><input autoFocus type="number" min="1" required value={form.amount} onChange={e=>update('amount',e.target.value)} placeholder="0"/></div></label><label>Category<select value={form.category} onChange={e=>update('category',e.target.value)}>{(form.type==='expense'?categories:incomeCategories).map(c=><option key={c}>{c}</option>)}</select></label><div className="form-two"><label>Date<input type="date" required value={form.date} onChange={e=>update('date',e.target.value)}/></label><label>Wallet<select value={form.walletId} onChange={e=>update('walletId',e.target.value)}>{wallets.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}</select></label></div><label>Note <span className="optional">(optional)</span><input value={form.note} onChange={e=>update('note',e.target.value)} placeholder="what was it for?"/></label></>}
 {type==='wallet'&&<><label>Wallet name<input required value={form.name} onChange={e=>update('name',e.target.value)} placeholder="e.g. BCA, Cash, GoPay"/></label><label>Wallet type<select value={form.type} onChange={e=>update('type',e.target.value)}><option value="cash">Cash</option><option value="bank">Bank account</option><option value="ewallet">E-wallet</option><option value="other">Other</option></select></label><label>Current balance<div className="amount-input"><span>Rp</span><input type="number" required value={form.balance} onChange={e=>update('balance',e.target.value)}/></div></label></>}

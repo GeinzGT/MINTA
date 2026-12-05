@@ -60,3 +60,15 @@ New installations start with a zero-balance Cash wallet and no sample transactio
 - Patungan supports QRIS image upload saved in IndexedDB for reuse on the same device, plus WhatsApp sharing. If the browser supports file sharing, the QRIS image can be attached to the share sheet; otherwise the WhatsApp message opens and the image must be attached manually.
 - Pemasukan Pasti and Pengeluaran Pasti are separate schedule pages. Daily, weekly, and monthly schedules can be created, paused, resumed, or deleted. Automatic schedules catch up when the app is reopened and use a per-schedule/per-date key to prevent duplicate ledger entries. Optional confirmation mode queues missed occurrences until the user confirms them.
 - Scheduled transactions update the selected wallet and appear in the regular transaction history only when processed. MINTA does not verify actual bank transfers.
+
+## Authentication setup (Google, Apple, Guest)
+
+The app now includes an authentication entry screen and Supabase Auth actions.
+Before enabling account login in production:
+
+1. In Supabase Authentication > Providers, enable Google and Apple and enter each provider's OAuth credentials.
+2. Add the deployed Vercel origin to Authentication > URL Configuration > Redirect URLs (for example `https://your-minta-domain.vercel.app/**`).
+3. In Supabase Authentication settings, enable Anonymous Sign-Ins and enable identity linking if you want cloud Guest sessions to be upgraded to Google/Apple without changing the Supabase user ID.
+4. Keep `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` set in Vercel for Production, Preview, and Development as needed, then redeploy.
+
+Guest mode can also run locally without Supabase. Local-only Guest data remains in IndexedDB on that browser/device. Cross-device cloud backup/synchronization and automatic migration of local-only Guest data are a separate integration step and are not claimed as complete by this authentication UI update.
