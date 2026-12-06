@@ -1,5 +1,5 @@
 
-const CACHE = 'minta-app-v4';
+const CACHE = 'minta-app-v5';
 
 const APP_SHELL = [
   '/',

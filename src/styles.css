@@ -345,3 +345,66 @@ html[data-theme="dark"] .auth-card{box-shadow:0 24px 80px rgba(0,0,0,.25)}
 html[data-theme="dark"] .feature-icon.mint{background:#1b3b2d;color:#78d5a8}html[data-theme="dark"] .feature-icon.blue{background:#202d49;color:#9bb5f1}html[data-theme="dark"] .feature-icon.purple{background:#302744;color:#b7a0e6}html[data-theme="dark"] .feature-icon.pink{background:#402936;color:#e6a6bd}html[data-theme="dark"] .feature-icon.green{background:#1d3929;color:#8dd59d}html[data-theme="dark"] .feature-icon.orange{background:#443324;color:#edb47a}html[data-theme="dark"] .feature-icon.cyan{background:#1d3b40;color:#82cbd1}html[data-theme="dark"] .feature-icon.yellow{background:#403a24;color:#dfc66e}
 @media(max-width:850px){.feature-card{padding:16px 14px}.feature-grid{column-gap:2px;row-gap:12px}.feature-item{font-size:9px;min-height:72px}.feature-icon{width:40px;height:40px;flex-basis:40px;border-radius:13px}}
 @media(max-width:390px){.feature-grid{column-gap:0}.feature-item{font-size:8px}.feature-icon{width:38px;height:38px;flex-basis:38px}}
+
+
+/* MINTA mobile-app / PWA viewport refinements */
+html {
+  width: 100%;
+  min-height: 100%;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior-x: none;
+}
+body, #root {
+  width: 100%;
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+}
+body {
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+button, a, input, select, textarea {
+  touch-action: manipulation;
+}
+button, [role="button"] {
+  -webkit-tap-highlight-color: transparent;
+}
+.app-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+@media (max-width: 800px) {
+  html, body, #root {
+    height: 100%;
+    min-height: 100%;
+  }
+  .app-shell {
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding-top: env(safe-area-inset-top);
+  }
+  .main-area {
+    min-height: calc(100vh - env(safe-area-inset-top));
+    min-height: calc(100dvh - env(safe-area-inset-top));
+    padding-bottom: calc(104px + env(safe-area-inset-bottom));
+  }
+  .mobile-nav {
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+    -webkit-backdrop-filter: blur(22px);
+    backdrop-filter: blur(22px);
+  }
+  .content-wrap {
+    padding-bottom: 16px;
+  }
+  .modal-backdrop {
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .modal-card {
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+}
