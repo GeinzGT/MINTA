@@ -2,10 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Activity, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Bell, Bot, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, CreditCard, Download, Ellipsis, FileText, Filter, Goal, House, LayoutDashboard, Lightbulb, LogOut, Menu, Moon, Plus, Search, Send, Settings, ShieldCheck, Sparkles, Sun, Target, TrendingDown, TrendingUp, Wallet, X, PieChart, Trash2, Pencil, ReceiptText, Users, Calculator, Upload, ImagePlus, CalendarClock, Repeat } from 'lucide-react';
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart as RePieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { db, money, today, monthKey, monthLabel, seedIfEmpty, getAccountStartDate } from './lib/db';
+import { db, money, today, monthKey, monthLabel, seedIfEmpty, getAccountStartDate, setActiveWorkspace, getDbForWorkspace } from './lib/db';
 import { answerFinanceQuestion, createAllocation } from './lib/intelligence';
 import { syncPending, watchConnection } from './lib/sync';
 import { supabase } from './lib/supabase';
+import { migrateGuestDataToAccount, loadAccountWorkspace, copyGuestLocalOnlyData } from './lib/guestMigration';
 
 const navItems = [
   { id: 'home', label: 'Home', icon: House },
@@ -40,13 +41,106 @@ function App() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
 
+  const guestWorkspace = () => localStorage.getItem('minta-guest-workspace') || 'guest-default';
+
+  const activateSession = async (nextSession) => {
+    if (!nextSession?.user || nextSession.user.is_anonymous) return false;
+    const userId = nextSession.user.id;
+    const accountWorkspace = `google-${userId}`;
+    const pendingGuest = localStorage.getItem('minta-pending-guest-upgrade');
+    const migratedMarker = `minta-migrated-guest-${userId}`;
+    const destination = getDbForWorkspace(accountWorkspace);
+
+    if (pendingGuest) {
+      const result = await migrateGuestDataToAccount(userId, pendingGuest);
+      if (result.migrated) localStorage.setItem(migratedMarker, pendingGuest);
+      const thisGuestWasAlreadyImported = localStorage.getItem(migratedMarker) === pendingGuest;
+      await loadAccountWorkspace(userId, destination);
+      // Copy local-only Guest features only when this exact Guest workspace was
+      // successfully imported by this Google account (including a safe retry).
+      if (thisGuestWasAlreadyImported) {
+        await copyGuestLocalOnlyData(pendingGuest, destination);
+        localStorage.removeItem(migratedMarker);
+      }
+      localStorage.removeItem('minta-pending-guest-upgrade');
+      if (result.existingAccount && !thisGuestWasAlreadyImported) {
+        setAuthError('Akun Google ini sudah memiliki data MINTA. Data Guest tetap tersimpan terpisah.');
+      }
+    } else {
+      await loadAccountWorkspace(userId, destination);
+    }
+
+    // Switch only after migration and hydration have completed successfully.
+    await setActiveWorkspace(accountWorkspace);
+    localStorage.removeItem('minta-local-guest');
+    setLocalGuest(false);
+    setSession(nextSession);
+    return true;
+  };
+
   useEffect(() => {
     let alive = true;
-    if (!supabase) { setAuthReady(true); return; }
-    supabase.auth.getSession().then(({ data }) => { if (alive) { setSession(data.session); setAuthReady(true); } });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession); setAuthReady(true);
-      if (nextSession) { localStorage.removeItem('minta-local-guest'); setLocalGuest(false); }
+    let eventVersion = 0;
+    const restore = async (initialSession) => {
+      if (!alive) return;
+      try {
+        if (initialSession?.user && !initialSession.user.is_anonymous) {
+          await activateSession(initialSession);
+        } else {
+          if (initialSession?.user?.is_anonymous && supabase) await supabase.auth.signOut();
+          const guest = guestWorkspace();
+          await setActiveWorkspace(guest);
+          setSession(null);
+          setLocalGuest(localStorage.getItem('minta-local-guest') === '1');
+        }
+      } catch (error) {
+        if (alive) {
+          setAuthError(error.message || 'Gagal memulihkan workspace akun. Data lokal tetap dipertahankan.');
+          const fallbackGuest = localStorage.getItem('minta-pending-guest-upgrade') || guestWorkspace();
+          await setActiveWorkspace(fallbackGuest);
+          setSession(null);
+          if (localStorage.getItem('minta-pending-guest-upgrade')) localStorage.setItem('minta-local-guest', '1');
+          setLocalGuest(localStorage.getItem('minta-local-guest') === '1');
+        }
+      } finally { if (alive) setAuthReady(true); }
+    };
+
+    if (!supabase) {
+      setActiveWorkspace(guestWorkspace()).finally(() => { if (alive) setAuthReady(true); });
+      return () => { alive = false; };
+    }
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'INITIAL_SESSION') return;
+      eventVersion += 1;
+      const version = eventVersion;
+      setAuthReady(false);
+      Promise.resolve().then(async () => {
+        if (!alive || version !== eventVersion) return;
+        if (nextSession?.user && !nextSession.user.is_anonymous) {
+          try { await activateSession(nextSession); }
+          catch (error) {
+            setAuthError(error.message || 'Workspace akun belum siap. Data Guest tetap aman.');
+            const fallbackGuest = localStorage.getItem('minta-pending-guest-upgrade') || guestWorkspace();
+            await setActiveWorkspace(fallbackGuest);
+            setSession(null);
+            if (localStorage.getItem('minta-pending-guest-upgrade')) localStorage.setItem('minta-local-guest', '1');
+            setLocalGuest(localStorage.getItem('minta-local-guest') === '1');
+          }
+        } else {
+          await setActiveWorkspace(guestWorkspace());
+          setSession(null);
+          setLocalGuest(localStorage.getItem('minta-local-guest') === '1');
+        }
+        if (alive) setAuthReady(true);
+      });
+    });
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (error) throw error;
+      if (eventVersion === 0) return restore(data?.session || null);
+    }).catch(error => {
+      if (alive) { setAuthError(error.message || 'Gagal memeriksa sesi akun.'); setActiveWorkspace(guestWorkspace()).finally(() => setAuthReady(true)); }
     });
     return () => { alive = false; listener.subscription.unsubscribe(); };
   }, []);
@@ -54,47 +148,53 @@ function App() {
   const continueAsGuest = async () => {
     setAuthBusy(true); setAuthError('');
     try {
-      if (supabase && navigator.onLine) {
-        const { data, error } = await supabase.auth.signInAnonymously();
-        if (error) throw error;
-        setSession(data.session);
-      } else {
-        localStorage.setItem('minta-local-guest', '1'); setLocalGuest(true);
-      }
-    } catch (error) {
-      // Guest mode remains usable locally even before anonymous auth is enabled in Supabase.
-      localStorage.setItem('minta-local-guest', '1'); setLocalGuest(true);
-      setAuthError('Guest lokal aktif. Untuk akun cloud, aktifkan Anonymous Sign-ins di Supabase.');
-    } finally { setAuthBusy(false); }
+      const workspace = guestWorkspace();
+      await setActiveWorkspace(workspace);
+      localStorage.setItem('minta-local-guest', '1');
+      setLocalGuest(true);
+    } catch (error) { setAuthError(error.message || 'Guest lokal tidak bisa dibuka.'); }
+    finally { setAuthBusy(false); }
   };
 
-  const authenticate = async (provider) => {
-    if (!supabase) { setAuthError('Koneksi Supabase belum tersedia. Periksa Environment Variables lalu redeploy.'); return; }
-    if (!navigator.onLine) { setAuthError('Login Google/Apple memerlukan koneksi internet.'); return; }
+  const authenticate = async () => {
+    if (!supabase) { setAuthError('Koneksi Supabase belum tersedia. Periksa VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY.'); return; }
+    if (!navigator.onLine) { setAuthError('Login Google memerlukan koneksi internet.'); return; }
     setAuthBusy(true); setAuthError('');
     try {
-      const options = { redirectTo: window.location.origin };
-      const result = session?.user?.is_anonymous
-        ? await supabase.auth.linkIdentity({ provider, options })
-        : await supabase.auth.signInWithOAuth({ provider, options });
-      if (result.error) throw result.error;
-    } catch (error) { setAuthError(error.message || 'Login belum berhasil. Periksa konfigurasi provider di Supabase.'); setAuthBusy(false); }
+      if (localGuest) localStorage.setItem('minta-pending-guest-upgrade', guestWorkspace());
+      const { error } = await supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: window.location.origin } });
+      if (error) throw error;
+    } catch (error) {
+      localStorage.removeItem('minta-pending-guest-upgrade');
+      setAuthError(error.message || 'Login Google belum berhasil.');
+      setAuthBusy(false);
+    }
   };
 
   const signOut = async () => {
-    if (supabase && session) await supabase.auth.signOut();
-    setSession(null); setLocalGuest(false); localStorage.removeItem('minta-local-guest');
+    const freshGuest = `guest-${crypto.randomUUID()}`;
+    // Set the destination before Supabase emits SIGNED_OUT so the auth listener
+    // cannot briefly reopen the previous Guest workspace.
+    localStorage.setItem('minta-guest-workspace', freshGuest);
+    localStorage.setItem('minta-local-guest', '1');
+    if (supabase && session) {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+    }
+    await setActiveWorkspace(freshGuest);
+    setSession(null); setLocalGuest(true); setAuthError('');
   };
+
   if (!authReady) return <div className="auth-loading">MINTA</div>;
-  if (session || localGuest) return <FinanceApp authUser={session?.user || null} authMode={session?.user?.is_anonymous ? 'guest-cloud' : session ? 'account' : 'guest-local'} onUpgrade={() => { window.dispatchEvent(new Event('minta-open-auth')); }} onSignOut={signOut} onGoogle={() => authenticate('google')} onApple={() => authenticate('apple')} authBusy={authBusy} authError={authError} />;
-  return <AuthWelcome onGoogle={() => authenticate('google')} onApple={() => authenticate('apple')} onGuest={continueAsGuest} busy={authBusy} error={authError} />;
+  if (session || localGuest) return <FinanceApp authUser={session?.user || null} authMode={session ? 'account' : 'guest-local'} onUpgrade={() => { window.dispatchEvent(new Event('minta-open-auth')); }} onSignOut={signOut} onGoogle={authenticate} authBusy={authBusy} authError={authError} />;
+  return <AuthWelcome onGoogle={authenticate} onGuest={continueAsGuest} busy={authBusy} error={authError} />;
 }
 
-function AuthWelcome({ onGoogle, onApple, onGuest, busy, error, showGuest = true }) {
-  return <div className="auth-screen"><div className="auth-card"><div className="auth-logo"><img src="/minta-logo.png" alt="MINTA" /></div><div className="auth-eyebrow">MAKE YOUR MONEY MAKE SENSE</div><h1>atur uangmu,<br/>tanpa ribet.</h1><p>kelola keuanganmu dengan lebih sadar, satu langkah kecil setiap hari.</p><div className="auth-actions"><button className="auth-provider" onClick={onGoogle} disabled={busy}><span className="google-g">G</span> Lanjutkan dengan Google</button><button className="auth-provider" onClick={onApple} disabled={busy}><span className="apple-mark">●</span> Lanjutkan dengan Apple</button>{showGuest&&<><div className="auth-divider"><span>atau</span></div><button className="auth-guest" onClick={onGuest} disabled={busy}>Lanjutkan sebagai Guest</button></>}</div><small className="auth-privacy">Dengan melanjutkan, data keuanganmu tetap menjadi milikmu.</small>{busy&&<div className="auth-message">menghubungkan akun...</div>}{error&&<div className="auth-error">{error}</div>}</div></div>;
+function AuthWelcome({ onGoogle, onGuest, busy, error, showGuest = true }) {
+  return <div className="auth-screen"><div className="auth-card"><div className="auth-logo"><img src="/minta-logo.png" alt="MINTA" /></div><div className="auth-eyebrow">MAKE YOUR MONEY MAKE SENSE</div><h1>atur uangmu,<br/>tanpa ribet.</h1><p>kelola keuanganmu dengan lebih sadar, satu langkah kecil setiap hari.</p><div className="auth-actions"><button className="auth-provider" onClick={onGoogle} disabled={busy}><span className="google-g">G</span> Lanjutkan dengan Google</button>{showGuest&&<><div className="auth-divider"><span>atau</span></div><button className="auth-guest" onClick={onGuest} disabled={busy}>Lanjutkan sebagai Guest</button></>}</div><small className="auth-privacy">Dengan melanjutkan, data keuanganmu tetap menjadi milikmu.</small>{busy&&<div className="auth-message">menghubungkan akun...</div>}{error&&<div className="auth-error">{error}</div>}</div></div>;
 }
 
-function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onApple, authBusy, authError }) {
+function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, authBusy, authError }) {
   const [page, setPage] = useState('home');
   const [dark, setDark] = useState(localStorage.getItem('minta-theme') === 'dark');
   const [online, setOnline] = useState(navigator.onLine);
@@ -115,15 +215,16 @@ function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onAppl
   const [accountStart, setAccountStart] = useState(today());
   const [showAuthUpgrade, setShowAuthUpgrade] = useState(false);
   useEffect(() => { const open = () => setShowAuthUpgrade(true); window.addEventListener('minta-open-auth', open); return () => window.removeEventListener('minta-open-auth', open); }, []);
+  useEffect(() => { if (authMode === 'account') setShowAuthUpgrade(false); }, [authMode]);
 
   const refresh = async () => {
     const [t,w,b,g,r] = await Promise.all([db.transactions.toArray(),db.wallets.toArray(),db.budgets.toArray(),db.goals.toArray(),db.recurring.toArray()]);
-    setTransactions(t.sort((a,b)=>b.date.localeCompare(a.date) || b.id-a.id)); setWallets(w); setBudgets(b); setGoals(g); setRecurring(r);
+    setTransactions(t.filter(row=>!row.deletedAt).sort((a,b)=>b.date.localeCompare(a.date) || b.id-a.id)); setWallets(w); setBudgets(b); setGoals(g); setRecurring(r);
   };
   useEffect(() => { (async()=>{ await seedIfEmpty(); await processRecurringSchedules(); setAccountStart(await getAccountStartDate()); await refresh(); })(); const stop=watchConnection(setOnline); const onVisible=()=>{if(document.visibilityState==='visible')processRecurringSchedules().then(refresh)}; const timer=setInterval(()=>processRecurringSchedules().then(refresh),60000); document.addEventListener('visibilitychange',onVisible); return ()=>{stop();clearInterval(timer);document.removeEventListener('visibilitychange',onVisible)}; }, []);
   useEffect(() => { localStorage.setItem('minta-theme', dark?'dark':'light'); document.documentElement.dataset.theme=dark?'dark':'light'; }, [dark]);
   useEffect(() => { if(!toast) return; const t=setTimeout(()=>setToast(''),2600); return ()=>clearTimeout(t); },[toast]);
-  useEffect(() => { if(online) syncPending().then(r=>setSyncLabel(r.configured?'Cloud sync siap dikonfigurasi':'Mode lokal aktif')); },[online]);
+  useEffect(() => { if(online && authMode==='account') syncPending().then(r=>setSyncLabel(r.authenticated?`${r.synced} perubahan tersinkron`:'Menunggu akun Google')).catch(error=>setSyncLabel(`Sync tertunda: ${error.message}`)); else setSyncLabel('Tersimpan lokal · Guest tidak disinkronkan'); },[online,authMode,transactions,wallets,budgets,goals]);
 
   const processRecurringSchedules = async () => {
     const schedules=await db.recurring.where('active').equals(1).toArray();
@@ -177,8 +278,8 @@ function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onAppl
     if(editing){
       const old=editing;
       await db.transaction('rw',db.transactions,db.wallets,async()=>{
-        const oldWallet=await db.wallets.get(old.walletId); if(oldWallet){const delta=old.type==='income'?-old.amount:old.amount; await db.wallets.update(old.walletId,{balance:Number(oldWallet.balance||0)+delta});}
-        const newWallet=await db.wallets.get(Number(data.walletId)); if(newWallet){const delta=data.type==='income'?amount:-amount; await db.wallets.update(Number(data.walletId),{balance:Number(newWallet.balance||0)+delta});}
+        const oldWallet=await db.wallets.get(old.walletId); if(oldWallet){const delta=old.type==='income'?-old.amount:old.amount; await db.wallets.update(old.walletId,{balance:Number(oldWallet.balance||0)+delta,updatedAt:now,synced:false});}
+        const newWallet=await db.wallets.get(Number(data.walletId)); if(newWallet){const delta=data.type==='income'?amount:-amount; await db.wallets.update(Number(data.walletId),{balance:Number(newWallet.balance||0)+delta,updatedAt:now,synced:false});}
         await db.transactions.update(old.id,{...data,amount,walletId:Number(data.walletId),updatedAt:now,synced:false});
       });
     } else {
@@ -189,7 +290,7 @@ function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onAppl
     }
     setModal(null);setEditing(null);await refresh();setToast(editing?'transaksi berhasil diperbarui':'transaksi berhasil disimpan');
   };
-  const deleteTransaction = async (t) => { if(!confirm('hapus transaksi ini?'))return; await db.transaction('rw',db.transactions,db.wallets,async()=>{const w=await db.wallets.get(t.walletId);if(w)await db.wallets.update(w.id,{balance:Number(w.balance||0)+(t.type==='income'?-t.amount:t.amount)});await db.transactions.delete(t.id)});await refresh();setToast('transaksi dihapus'); };
+  const deleteTransaction = async (t) => { if(!confirm('hapus transaksi ini?'))return; await db.transaction('rw',db.transactions,db.wallets,async()=>{const w=await db.wallets.get(t.walletId);if(w)await db.wallets.update(w.id,{balance:Number(w.balance||0)+(t.type==='income'?-t.amount:t.amount),updatedAt:Date.now(),synced:false});await db.transactions.update(t.id,{deletedAt:Date.now(),updatedAt:Date.now(),synced:false})});await refresh();setToast('transaksi dihapus'); };
   const saveWallet = async (d) => { const now=Date.now(); if(editing) await db.wallets.update(editing.id,{...d,balance:Number(d.balance),updatedAt:now,synced:false}); else await db.wallets.add({...d,balance:Number(d.balance||0),createdAt:now,updatedAt:now,synced:false});setModal(null);setEditing(null);await refresh();setToast('wallet tersimpan'); };
   const saveBudget = async (d) => { const existing=await db.budgets.where({category:d.category,month}).first(); if(existing)await db.budgets.update(existing.id,{limit:Number(d.limit),updatedAt:Date.now(),synced:false});else await db.budgets.add({...d,limit:Number(d.limit),month,updatedAt:Date.now(),synced:false});setModal(null);await refresh();setToast('budget tersimpan'); };
   const saveGoal = async (d) => { if(editing)await db.goals.update(editing.id,{...d,target:Number(d.target),saved:Number(d.saved),updatedAt:Date.now(),synced:false});else await db.goals.add({...d,target:Number(d.target),saved:Number(d.saved||0),createdAt:Date.now(),updatedAt:Date.now(),synced:false});setModal(null);setEditing(null);await refresh();setToast('target tabungan tersimpan'); };
@@ -230,7 +331,7 @@ function FinanceApp({ authUser, authMode, onUpgrade, onSignOut, onGoogle, onAppl
       </motion.div></AnimatePresence></div>
       <footer className="footer-note">MINTA <span>·</span> make your money make sense. <span className="footer-status">{online?'data tersimpan di perangkat':'kamu sedang offline'}</span></footer>
     </main>
-    {showAuthUpgrade&&<div className="auth-upgrade-overlay"><button className="auth-upgrade-close" onClick={()=>setShowAuthUpgrade(false)} aria-label="Tutup">×</button><AuthWelcome onGoogle={onGoogle} onApple={onApple} onGuest={()=>setShowAuthUpgrade(false)} busy={authBusy} error={authError} showGuest={false}/></div>}
+    {showAuthUpgrade&&<div className="auth-upgrade-overlay"><button className="auth-upgrade-close" onClick={()=>setShowAuthUpgrade(false)} aria-label="Tutup">×</button><AuthWelcome onGoogle={onGoogle} onGuest={()=>setShowAuthUpgrade(false)} busy={authBusy} error={authError} showGuest={false}/></div>}
     <AnimatePresence>{modal&&<Modal type={modal} editing={editing} wallets={wallets} onClose={()=>{setModal(null);setEditing(null)}} onSave={{transaction:addTransaction,wallet:saveWallet,budget:saveBudget,goal:saveGoal}[modal]}/>}</AnimatePresence>
     <AnimatePresence>{toast&&<motion.div className="toast" initial={{opacity:0,y:15}} animate={{opacity:1,y:0}} exit={{opacity:0,y:10}}><Check size={16}/>{toast}</motion.div>}</AnimatePresence>
   </div>;
@@ -244,12 +345,29 @@ function StatCard({label,value,icon:Icon,tone='mint',change}){return <div classN
 function HomePage({month,changeMonth,income,expense,totalBalance,monthTx,wallets,currentBudget,goals,setPage,openAdd,setEditing,setModal,deleteTransaction}){
  const recent=monthTx.slice(0,5); const spent=currentBudget.reduce((s,b)=>s+monthTx.filter(t=>t.type==='expense'&&t.category===b.category).reduce((a,t)=>a+t.amount,0),0); const budgetLimit=currentBudget.reduce((s,b)=>s+b.limit,0);
  return <><div className="welcome-row"><div><p className="muted">here’s your financial snapshot</p><h2>make today count<span>.</span></h2></div><MonthControl month={month} changeMonth={changeMonth}/></div>
- <div className="hero-grid"><div className="balance-card"><div className="balance-orb orb-one"/><div className="balance-orb orb-two"/><div className="balance-head"><span>Total balance</span><span className="balance-chip"><ShieldCheck size={13}/> Your money overview</span></div><div className="balance-amount">{money(totalBalance)}</div><div className="balance-bottom"><div><small>INCOME THIS MONTH</small><b><ArrowDownLeft size={15}/>{money(income)}</b></div><div><small>EXPENSE THIS MONTH</small><b><ArrowUpRight size={15}/>{money(expense)}</b></div></div></div><div className="quick-card"><div className="quick-title"><div className="quick-icon"><Sparkles size={17}/></div><b>Quick actions</b></div><button onClick={openAdd}><span className="quick-plus"><Plus size={17}/></span><span><b>Add transaction</b><small>catat uang masuk atau keluar</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('wallets')}><span className="quick-wallet"><Wallet size={17}/></span><span><b>Manage wallets</b><small>atur semua sumber uangmu</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('insights')}><span className="quick-chart"><PieChart size={17}/></span><span><b>See insights</b><small>pahami pola pengeluaran</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('budget')}><span className="quick-chart"><Target size={17}/></span><span><b>Budget & batas pengeluaran</b><small>atur batas uangmu</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('fixed-income')}><span className="quick-wallet"><ArrowDownLeft size={17}/></span><span><b>Pemasukan Pasti</b><small>uang saku dan pemasukan rutin</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('fixed-expense')}><span className="quick-chart"><Repeat size={17}/></span><span><b>Pengeluaran Pasti</b><small>tagihan dan pengeluaran rutin</small></span><ChevronRight size={17}/></button><button onClick={()=>setPage('split')}><span className="quick-wallet"><Users size={17}/></span><span><b>Patungan</b><small>hitung dan bagi tagihan</small></span><ChevronRight size={17}/></button></div></div>
+ <div className="hero-grid"><div className="balance-card"><div className="balance-orb orb-one"/><div className="balance-orb orb-two"/><div className="balance-head"><span>Total balance</span><span className="balance-chip"><ShieldCheck size={13}/> Your money overview</span></div><div className="balance-amount">{money(totalBalance)}</div><div className="balance-bottom"><div><small>INCOME THIS MONTH</small><b><ArrowDownLeft size={15}/>{money(income)}</b></div><div><small>EXPENSE THIS MONTH</small><b><ArrowUpRight size={15}/>{money(expense)}</b></div></div></div><FeatureGrid {...{setPage,openAdd}}/></div>
  <div className="stats-grid"><StatCard label="Income" value={income} icon={TrendingUp} tone="income" change="total pemasukan bulan ini"/><StatCard label="Expenses" value={expense} icon={TrendingDown} tone="expense" change="total pengeluaran bulan ini"/><StatCard label="Net cash flow" value={income-expense} icon={ArrowLeftRight} tone="violet" change="pemasukan dikurangi pengeluaran"/></div>
  <div className="two-col"><section className="panel"><SectionHeading title="Recent transactions" sub="aktivitas keuangan terakhirmu" action={<button className="text-action" onClick={()=>setPage('activity')}>See all <ChevronRight size={15}/></button>}/>{recent.length?<div className="transaction-list">{recent.map(t=><TransactionRow key={t.id} t={t} wallets={wallets} onEdit={()=>{setEditing(t);setModal('transaction')}} onDelete={()=>deleteTransaction(t)}/>)}</div>:<Empty text="belum ada transaksi di bulan ini"/>}</section><section className="panel"><SectionHeading title="Budget overview" sub="pantau batas pengeluaranmu" action={<button className="text-action" onClick={()=>setPage('budget')}>Manage <ChevronRight size={15}/></button>}/>{currentBudget.length?currentBudget.slice(0,4).map(b=>{const used=monthTx.filter(t=>t.type==='expense'&&t.category===b.category).reduce((s,t)=>s+t.amount,0);const pct=Math.min(100,used/b.limit*100);return <div className="budget-line" key={b.id}><div className="budget-meta"><b>{b.category}</b><span>{money(used)} <i>/ {money(b.limit)}</i></span></div><div className="progress"><span style={{width:`${pct}%`}} className={pct>90?'danger':''}/></div></div>}):<div className="empty-budget"><div className="empty-illustration"><PieChart size={26}/></div><b>Give your money a plan</b><p>buat budget supaya pengeluaran lebih terarah.</p><button className="soft-button" onClick={()=>setPage('budget')}>Create a budget <Plus size={15}/></button></div>}</section></div>
  <div className="panel goal-strip"><div className="goal-strip-icon"><Target size={22}/></div><div className="goal-strip-copy"><b>{goals.length?`${goals.length} active saving goal${goals.length>1?'s':''}`:'Start a little saving habit'}</b><p>{goals.length?'keep your progress moving, one step at a time.':'set a target and make your future plans happen.'}</p></div><button className="soft-button" onClick={()=>setPage('goals')}>View goals <ChevronRight size={15}/></button></div>
  </>;
 }
+function FeatureGrid({setPage,openAdd}) {
+ const [showAll,setShowAll]=useState(false);
+ const items=[
+  {label:'Transaksi',icon:ArrowLeftRight,tone:'mint',action:openAdd},
+  {label:'Wallet',icon:Wallet,tone:'blue',action:()=>setPage('wallets')},
+  {label:'Insights',icon:PieChart,tone:'purple',action:()=>setPage('insights')},
+  {label:'Budget',icon:Target,tone:'pink',action:()=>setPage('budget')},
+  {label:'Pemasukan Rutin',icon:ArrowDownLeft,tone:'green',action:()=>setPage('fixed-income')},
+  {label:'Pengeluaran Rutin',icon:Repeat,tone:'orange',action:()=>setPage('fixed-expense')},
+  {label:'Patungan',icon:Users,tone:'cyan',action:()=>setPage('split')},
+  {label:'Target',icon:Goal,tone:'yellow',action:()=>setPage('goals')},
+  {label:'Riwayat Bulanan',icon:CalendarDays,tone:'blue',action:()=>setPage('history')},
+  {label:'MINTA AI',icon:Bot,tone:'purple',action:()=>setPage('ai')}
+ ];
+ return <section className="feature-card"><div className="feature-heading"><div><b>Fitur MINTA</b><small>akses cepat ke kebutuhan keuanganmu</small></div><button onClick={()=>setShowAll(v=>!v)}>{showAll?'Tutup':'Lihat semua'} <ChevronRight size={14} className={showAll?'rotate':''}/></button></div><div className="feature-grid">{items.slice(0,showAll?items.length:8).map(item=><button type="button" className="feature-item" key={item.label} onClick={item.action}><span className={`feature-icon ${item.tone}`}><item.icon size={21}/></span><span>{item.label}</span></button>)}</div></section>;
+}
+
 function TransactionRow({t,wallets,onEdit,onDelete}){const income=t.type==='income';return <div className="transaction-row"><div className={`tx-icon ${income?'tx-income':'tx-expense'}`}>{income?<ArrowDownLeft size={18}/>:<ArrowUpRight size={18}/>}</div><div className="tx-main"><b>{t.note||t.category}</b><small>{t.category} · {wallets.find(w=>w.id===t.walletId)?.name||'Wallet'} · {new Date(`${t.date}T00:00:00`).toLocaleDateString('id-ID',{day:'numeric',month:'short'})}</small></div><div className={`tx-amount ${income?'positive':''}`}>{income?'+':'−'}{money(t.amount)}</div><div className="row-actions"><button onClick={onEdit} title="Edit"><Pencil size={14}/></button><button onClick={onDelete} title="Delete"><Trash2 size={14}/></button></div></div>}
 function Empty({text}){return <div className="empty-state"><div className="empty-illustration"><ReceiptText size={24}/></div><p>{text}</p></div>}
 function ActivityPage({filteredTransactions,search,setSearch,filterType,setFilterType,wallets,setEditing,setModal,deleteTransaction,openAdd,setPage}){return <><div className="page-intro"><p>all your money moves, in one place.</p><div className="intro-actions"><button className="soft-button" onClick={()=>setPage('fixed-income')}><ArrowDownLeft size={15}/> Pemasukan Pasti</button><button className="soft-button" onClick={()=>setPage('fixed-expense')}><Repeat size={15}/> Pengeluaran Pasti</button><button className="soft-button" onClick={()=>setPage('split')}><Users size={15}/> Patungan</button><button className="add-button" onClick={openAdd}><Plus size={17}/> Add transaction</button></div></div><div className="panel"><div className="activity-tools"><div className="search-box"><Search size={17}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="search transactions..."/></div><div className="filter-pills">{['all','expense','income'].map(f=><button key={f} className={filterType===f?'selected':''} onClick={()=>setFilterType(f)}>{f==='all'?'All':f==='expense'?'Expenses':'Income'}</button>)}</div></div>{filteredTransactions.length?<div className="transaction-list">{filteredTransactions.map(t=><TransactionRow key={t.id} t={t} wallets={wallets} onEdit={()=>{setEditing(t);setModal('transaction')}} onDelete={()=>deleteTransaction(t)}/>)}</div>:<Empty text="transaksi belum ditemukan"/>}</div></>}

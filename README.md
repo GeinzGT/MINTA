@@ -2,13 +2,13 @@
 
 `make your money make sense.`
 
-MINTA is a mobile-first React + Vite personal finance app. This revision keeps the existing app structure and adds a local MINTA Intelligence experience, Smart Money Allocation, What If Simulation, simpler navigation, and broader dark-mode contrast fixes.
+MINTA is a mobile-first React + Vite personal finance app. It uses IndexedDB for local/offline data and Supabase Auth + Postgres for Google-account workspaces.
 
 ## Requirements
 
 - Node.js 20+
 - npm
-- Optional: a Supabase project (cloud authentication and sync are not active yet)
+- Supabase project for Google sign-in and cloud sync
 
 ## Run locally
 
@@ -17,58 +17,43 @@ npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite.
+Create `.env.local` in the project root:
 
-## What's included in this revision
+```dotenv
+VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLISHABLE_OR_ANON_KEY
+```
 
-- **MINTA Intelligence (local):** common finance questions are answered using local calculations and the user's locally stored balance, income, expenses, and category totals. It does not call Gemini, OpenAI, or another model API.
-- **Smart Money Allocation:** enter newly received money, choose how many days it must last, and select Balanced, Needs First, or Saving Focus. The suggested categories and daily average are calculated locally.
-- **Apply allocation:** applies the recommended food, transport, education, and entertainment amounts as monthly category budget limits. Savings and emergency-fund amounts remain recommendations; they are not treated as expenses or transfers.
-- **What If Simulation:** adjust a savings target and see the remaining amount and indicative daily allowance. Simulation does not change the actual balance, transactions, or budgets.
-- **Simplified navigation:** the five main destinations remain Home, Activity, Insights, Goals, and AI. Wallets and Budget are accessed from Home; Patungan from Activity; Monthly History from Insights; Settings from the top-right settings control.
-- **Dark mode contrast:** additional theme-aware styles cover text, controls, forms, chat, and new AI panels.
+Only use a publishable/anon key in browser code. Never use `service_role`, `sb_secret_`, database passwords, or access tokens in `VITE_` variables. Keep `.env.local` out of Git and shared ZIP files.
 
-## Current implementation boundaries
+## Guest and Google workspace model
 
-- Supabase client configuration exists, but real Google/Apple authentication, Guest-to-account migration, user-scoped cloud sync, and conflict resolution are **not implemented**.
-- Offline transaction storage uses IndexedDB. MINTA Intelligence and the new allocation/simulation calculations run locally.
-- The current Patungan page is still an equal-split calculator. QRIS upload and sharing an image with WhatsApp are **not implemented in this revision**.
-- Uang Batasan with configurable weekly/monthly cycles and automatic allowance schedules are **not implemented in this revision**.
-- The app does not connect to bank accounts or verify that an allowance transfer was actually received.
-- The What If tool is a simple cash-allocation simulation, not a forecast or financial guarantee.
+- Guest data is local-only in IndexedDB.
+- Each Google user has an isolated cloud workspace and account-specific IndexedDB cache.
+- Guest → Google imports financial records only if that Google account has no MINTA records.
+- If that account already has data, MINTA loads it without merging Guest records.
+- Guest data is never automatically deleted.
+- Signing out opens a new empty Guest workspace; signing into the same Google account restores its account workspace.
+- Wallets, transactions, budgets, and goals sync between IndexedDB and Supabase. Recurring schedules and QRIS remain local-only in this version.
 
-## Supabase configuration
+## Supabase setup
 
-The Supabase client placeholder is in `src/lib/supabase.js`. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` only when you are ready to configure Supabase Auth, database schema, and Row Level Security (RLS). Do not expose a Supabase service-role key in the frontend.
+The current Supabase project was confirmed to have Auth tables but no MINTA tables. Open Supabase Dashboard → SQL Editor and run **`supabase-schema.sql` once**. It creates the four MINTA tables, RLS policies, authenticated-role grants, and the atomic `minta_import_guest_data` RPC.
 
-## Build and preview
+See `MINTA-AUTH-OFFLINE-SETUP.md` for OAuth redirect configuration and the safe test sequence. Do not run `supabase-minta-auth-migration.sql` for a fresh/empty project; that is an incremental migration file for an existing schema.
+
+## Build and deploy
 
 ```bash
 npm run build
 npm run preview
 ```
 
-## Deploy to Vercel
+Deploy the project to Vercel and configure `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in the appropriate Vercel environment scopes. Redeploy after changing environment variables.
 
-Import the project/repository into Vercel. The included `vercel.json` routes app navigation to the Vite single-page application. No AI API key is needed for MINTA Intelligence.
+## Important limitations
 
-## First-run data
-
-New installations start with a zero-balance Cash wallet and no sample transactions. The first local launch date is saved as the beginning of the local financial history. This is device-local and is not yet tied to a real user account.
-
-## Recent feature updates
-- Patungan supports QRIS image upload saved in IndexedDB for reuse on the same device, plus WhatsApp sharing. If the browser supports file sharing, the QRIS image can be attached to the share sheet; otherwise the WhatsApp message opens and the image must be attached manually.
-- Pemasukan Pasti and Pengeluaran Pasti are separate schedule pages. Daily, weekly, and monthly schedules can be created, paused, resumed, or deleted. Automatic schedules catch up when the app is reopened and use a per-schedule/per-date key to prevent duplicate ledger entries. Optional confirmation mode queues missed occurrences until the user confirms them.
-- Scheduled transactions update the selected wallet and appear in the regular transaction history only when processed. MINTA does not verify actual bank transfers.
-
-## Authentication setup (Google, Apple, Guest)
-
-The app now includes an authentication entry screen and Supabase Auth actions.
-Before enabling account login in production:
-
-1. In Supabase Authentication > Providers, enable Google and Apple and enter each provider's OAuth credentials.
-2. Add the deployed Vercel origin to Authentication > URL Configuration > Redirect URLs (for example `https://your-minta-domain.vercel.app/**`).
-3. In Supabase Authentication settings, enable Anonymous Sign-Ins and enable identity linking if you want cloud Guest sessions to be upgraded to Google/Apple without changing the Supabase user ID.
-4. Keep `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` set in Vercel for Production, Preview, and Development as needed, then redeploy.
-
-Guest mode can also run locally without Supabase. Local-only Guest data remains in IndexedDB on that browser/device. Cross-device cloud backup/synchronization and automatic migration of local-only Guest data are a separate integration step and are not claimed as complete by this authentication UI update.
+- First-time Google login and first cloud hydration require internet.
+- Recurring schedules and QRIS are device-local and do not sync across devices.
+- Conflict resolution uses `updated_at` timestamps; device clock differences and simultaneous offline edits should be tested before relying on it for important records.
+- Use dummy data for the first migration and multi-account tests. Back up existing browser data before testing.

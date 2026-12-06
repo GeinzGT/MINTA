@@ -1,24 +1,94 @@
-const CACHE = 'minta-app-v3';
-const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/minta-logo.png', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/favicon.png'];
+
+const CACHE = 'minta-app-v4';
+
+const APP_SHELL = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/minta-logo.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/apple-touch-icon.png',
+  '/favicon.png'
+];
+
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(
+    caches.open(CACHE)
+      .then(cache => cache.addAll(APP_SHELL))
+      .then(() => self.skipWaiting())
+  );
 });
+
 self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('minta-') && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil(
+    caches.keys()
+      .then(keys =>
+        Promise.all(
+          keys
+            .filter(key => key.startsWith('minta-') && key !== CACHE)
+            .map(key => caches.delete(key))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
 });
+
 self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+
+  if (
+    request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api/')
+  ) return;
+
   if (request.mode === 'navigate') {
-    event.respondWith(fetch(request).then(response => {
-      if (response && response.ok) caches.open(CACHE).then(cache => cache.put('/index.html', response.clone()));
-      return response;
-    }).catch(() => caches.match('/index.html').then(cached => cached || caches.match('/'))));
+    event.respondWith(
+      fetch(request)
+        .then(response => {
+          if (response && response.ok) {
+            // Clone sebelum proses asynchronous cache dimulai.
+            const responseCopy = response.clone();
+
+            caches.open(CACHE)
+              .then(cache => cache.put('/index.html', responseCopy))
+              .catch(() => {});
+          }
+
+          return response;
+        })
+        .catch(() =>
+          caches.match('/index.html')
+            .then(cached => cached || caches.match('/'))
+        )
+    );
+
     return;
   }
-  event.respondWith(fetch(request).then(response => {
-    if (response && response.ok && response.type === 'basic') caches.open(CACHE).then(cache => cache.put(request, response.clone()));
-    return response;
-  }).catch(() => caches.match(request).then(cached => cached || caches.match('/index.html'))));
+
+  event.respondWith(
+    fetch(request)
+      .then(response => {
+        if (
+          response &&
+          response.ok &&
+          response.type === 'basic'
+        ) {
+          // Clone langsung setelah response diterima.
+          const responseCopy = response.clone();
+
+          caches.open(CACHE)
+            .then(cache => cache.put(request, responseCopy))
+            .catch(() => {});
+        }
+
+        return response;
+      })
+      .catch(() =>
+        caches.match(request)
+          .then(cached => cached || caches.match('/index.html'))
+      )
+  );
 });
